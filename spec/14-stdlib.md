@@ -847,11 +847,16 @@ message type, so a peer built from a different declaration fails loudly instead
 of decoding another type's bytes. **A field goes into that digest under its JSON
 key**, because that is what decides the bytes; a `Default` stays out of it, since
 it changes what a decoder will accept rather than what an encoder writes. Every
-connection is TLS 1.3, mutually authenticated, with no plaintext path. **Delivery is best-effort:**
+connection is TLS 1.3, its keys agreed with the hybrid post-quantum
+X25519MLKEM768, both ends authenticated by the cluster key, with no plaintext
+path. **Delivery is best-effort:**
 messages queued when a node is declared down are dropped.
 
 **The cluster key** is what a connection proves both ends hold; two nodes with
-different keys turn each other away. It is the last `setKey` the program made,
+different keys turn each other away. Each end proves it with an HMAC-SHA256,
+under the key, of keying material exported from that TLS session, so a proof is
+worthless on any other connection: an attacker terminating TLS on both sides
+cannot pass one on. It is the last `setKey` the program made,
 else `HIVE_SYSLINK_KEY`, else `~/.hive/syslink.key`, which is created on first use
 — so every program a user runs on one machine shares a key unless told otherwise.
 

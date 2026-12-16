@@ -45,11 +45,11 @@ import (
 // Every connection is TLS 1.3, mutually authenticated, always: no plaintext
 // path and no flag to negotiate one away. Certificates are generated at boot
 // and thrown away — they carry keys, not identity. Identity comes from a
-// cluster secret proven over the pair of certificates as each side locally
-// sees them, which stops an attacker terminating TLS on both sides from
-// relaying one side's proof to the other.
+// cluster secret proven over the TLS session's own keying material, which
+// stops an attacker terminating TLS on both sides from relaying one side's
+// proof to the other.
 const (
-	syslinkMagic = "HIVE-SL1"
+	syslinkMagic = "HIVE-SL2"
 
 	// The period between health checks while a peer is answering, and how much a
 	// check that went unanswered brings the next one forward. A peer that looks
@@ -868,9 +868,7 @@ func serverTLS(cert tls.Certificate) *tls.Config {
 		MinVersion:   tls.VersionTLS13,
 		MaxVersion:   tls.VersionTLS13,
 
-		// Any certificate is accepted, because the certificate is not the
-		// identity. Requiring one is what makes the peer's key available for the
-		// binding below.
+		// Any certificate is accepted, because the certificate is not the identity.
 		ClientAuth: tls.RequireAnyClientCert,
 	}
 }
@@ -884,40 +882,28 @@ func clientTLS(cert tls.Certificate) *tls.Config {
 	}
 }
 
-// bindingProof ties knowledge of the cluster secret to this exact pair of
-// certificates, as seen from one end. Both ends compute it from their own view
-// and agree only when the same two certificates sit at the two ends. An
-// attacker terminating TLS on both sides holds a proof over (peer, itself) and
-// needs one over (itself, other peer), which it cannot produce.
-func bindingProof(secret Secret, role string, mine, theirs []byte) []byte {
+// bindingProof ties knowledge of the cluster secret to one TLS session. A relay
+// holds two sessions with different keying material, so a proof made for one is
+// no use on the other, even to a relay holding both nodes' certificate keys.
+func bindingProof(secret Secret, role string, session []byte) []byte {
 	defer runtime.KeepAlive(secret)
 	mac := hmac.New(sha256.New, secret.bytes())
-	mac.Write([]byte("hive-syslink-v1|"))
+	mac.Write([]byte("hive-syslink-v2|"))
 	mac.Write([]byte(role))
 	mac.Write([]byte("|"))
-	mac.Write(mine)
-	mac.Write(theirs)
+	mac.Write(session)
 	return mac.Sum(nil)
 }
 
-func certHashes(conn *tls.Conn) (mine, theirs []byte, err error) {
-	cert, err := ephemeralCert()
-	if err != nil {
-		return nil, nil, err
-	}
+func sessionKey(conn *tls.Conn) ([]byte, error) {
 	state := conn.ConnectionState()
-	if len(state.PeerCertificates) == 0 {
-		return nil, nil, errors.New("the peer presented no certificate")
-	}
-	m := sha256.Sum256(cert.Certificate[0])
-	t := sha256.Sum256(state.PeerCertificates[0].Raw)
-	return m[:], t[:], nil
+	return state.ExportKeyingMaterial("EXPERIMENTAL-hive-syslink", nil, 32)
 }
 
 // handshakeInitiator runs the dialing half: prove we hold the cluster key,
-// bound to this exact pair of certificates, and learn where the peer says it
-// can be reached. That advertised endpoint is what the connection is filed
-// under, so two spellings of the same node share one pipe.
+// bound to this TLS session, and learn where the peer says it can be reached.
+// That advertised endpoint is what the connection is filed under, so two
+// spellings of the same node share one pipe.
 //
 // Note what is not checked: there is no node name to claim and none to verify.
 // A node is identified by where it is, and you reached it by dialing there.
@@ -929,14 +915,14 @@ func handshakeInitiator(conn *tls.Conn) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	mine, theirs, err := certHashes(conn)
+	session, err := sessionKey(conn)
 	if err != nil {
 		return "", err
 	}
 
 	hello := []byte(syslinkMagic)
 	hello = appendString(hello, SyslinkNode())
-	hello = append(hello, bindingProof(secret, "initiator", mine, theirs)...)
+	hello = append(hello, bindingProof(secret, "initiator", session)...)
 	conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 	if _, err := conn.Write(hello); err != nil {
 		return "", err
@@ -963,7 +949,7 @@ func handshakeInitiator(conn *tls.Conn) (string, error) {
 	if _, err := io.ReadFull(r, proof); err != nil {
 		return "", err
 	}
-	want := bindingProof(secret, "responder", theirs, mine)
+	want := bindingProof(secret, "responder", session)
 	if !hmac.Equal(proof, want) {
 		return "", errors.New("the peer could not prove it shares this cluster's key")
 	}
@@ -982,7 +968,7 @@ func handshakeResponder(conn *tls.Conn) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	mine, theirs, err := certHashes(conn)
+	session, err := sessionKey(conn)
 	if err != nil {
 		return "", err
 	}
@@ -1004,7 +990,7 @@ func handshakeResponder(conn *tls.Conn) (string, error) {
 	if _, err := io.ReadFull(r, proof); err != nil {
 		return "", err
 	}
-	want := bindingProof(secret, "initiator", theirs, mine)
+	want := bindingProof(secret, "initiator", session)
 	if !hmac.Equal(proof, want) {
 		return "", errors.New("the caller could not prove it shares this cluster's key")
 	}
@@ -1014,7 +1000,7 @@ func handshakeResponder(conn *tls.Conn) (string, error) {
 
 	hello := []byte(syslinkMagic)
 	hello = appendString(hello, SyslinkNode())
-	hello = append(hello, bindingProof(secret, "responder", mine, theirs)...)
+	hello = append(hello, bindingProof(secret, "responder", session)...)
 	conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 	if _, err := conn.Write(hello); err != nil {
 		return "", err

@@ -1785,12 +1785,13 @@ func syslinkNodes(): Str {
           another type's bytes**. Both nodes must be built from the same mailbox
           declaration. A field enters the digest **under its JSON key**; a ~BT~Default~BT~
           stays out.
-        * **Every connection is TLS 1.3, mutually authenticated, with no plaintext
-          path**, and nothing to turn on or off.
+        * **Every connection is TLS 1.3 with a post-quantum key exchange
+          (X25519MLKEM768), with no plaintext path**, and nothing to turn on or off.
 
         ## The cluster key
 
-        Both ends of a connection prove they hold it; nodes with different keys turn
+        Both ends of a connection prove they hold it, over that TLS session, so
+        nothing between them can relay the proof; nodes with different keys turn
         each other away. It is the last ~BT~setKey~BT~ the program made, else
         ~BT~HIVE_SYSLINK_KEY~BT~, else ~BT~~/.hive/syslink.key~BT~, created on first use.
 
